@@ -80,9 +80,10 @@ class ChatCompletionsVisionTests(unittest.TestCase):
         self.captured = {}
 
         def fake_stream(cookies, prompt, expires, timeout, account_id=None,
-                        images=None):
+                        images=None, videos=None):
             self.captured["prompt"] = prompt
             self.captured["images"] = images
+            self.captured["videos"] = videos
             yield from REPLY
 
         self.patches = [patch.object(app, "safe_chat_stream",
@@ -121,6 +122,7 @@ class ChatCompletionsVisionTests(unittest.TestCase):
     def test_text_only_passes_empty_list(self):
         asyncio.run(app.chat_completions(self._req("hello"), Response()))
         self.assertEqual(self.captured["images"], [])
+        self.assertEqual(self.captured["videos"], [])
 
 
 class EngineChatStreamVisionTests(unittest.TestCase):
