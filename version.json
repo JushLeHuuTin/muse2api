@@ -1,11 +1,13 @@
 {
   "highlights": [
+    "1.6.17：流式对话增加心跳保活。视频提问首字慢（超过 100 秒），中间隧道/代理会在约 100 秒无数据后掐断连接；现在 safe_chat_stream 在队列空闲 15 秒就发一个 SSE 注释 \": ping\"，标准 SSE 客户端会忽略注释，只用来保活。实测验证：同样链路上有数据持续流动的长回答能活过 126 秒，无数据的视频提问在 104~105 秒断流。非流式调用自动跳过心跳，纯文本/图片行为不变。",
     "1.6.16：聊天接口真正支持视频（video chat）。之前 /v1/chat/completions 收到视频只能扁平成文字，模型看不到视频；现在 video_url part 会经 _attach_images 真实挂到网页聊天框再发送（复用生图参考视频的 CDP 上传机制，mp4/mov/webm/3gp，单个 ≤40 MiB、时长 ≤120 秒），挂不上直接报 502，绝不静默回落到纯文本。视频理解首字慢，首字等待从 40 秒放宽到 150 秒。纯文本对话、图片 vision 与生图/生视频行为不变。"
   ],
   "highlights_en": [
+    "1.6.17: streaming chat now sends a keepalive heartbeat. Video questions are slow to produce a first token (over 100s), and the tunnel/proxy in between drops connections after ~100s with no data; safe_chat_stream now emits an SSE comment \": ping\" whenever its queue stays empty for 15s. Standard SSE clients ignore comments, so only the connection stays alive. Verified live: a long answer with continuously flowing tokens survived past 126s on the same path, while a silent video question broke at 104-105s. Non-stream calls skip the heartbeat, and text/image behavior is unchanged.",
     "1.6.16: chat endpoints now truly support video (video chat). Previously /v1/chat/completions could only flatten a video to text and the model never saw it; video_url parts are now attached to the web chat composer via _attach_images (reusing the image-generation reference-video CDP upload mechanism, mp4/mov/webm/3gp, single file ≤40 MiB, duration ≤120s) before sending, and a failed attach returns 502 instead of silently falling back to text-only. Video understanding is slow to start, so the first-token wait is relaxed from 40s to 150s for video. Text-only chat, image vision and image/video generation are unchanged."
   ],
   "repo": "https://github.com/czg86389-hub/muse2api",
   "updated_at": "2026-12-09",
-  "version": "1.6.16"
+  "version": "1.6.17"
 }

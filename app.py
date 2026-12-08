@@ -446,6 +446,18 @@ def _renew_and_persist(acc_id: str, wake_vm: bool = True, force: bool = False) -
     return store.get_account(acc_id)
 
 
+# 流式心跳：对话首字慢（视频理解实测 40 秒以上才出首字）时，客户端到
+# 服务器之间的隧道/代理会在约 100 秒无数据后掐断连接（实测视频提问在
+# 104~105 秒断流，而同样链路上有数据持续流动的长回答能活过 126 秒）。
+# safe_chat_stream 在队列空闲超过这个间隔就 yield 一个 _HEARTBEAT 哨兵，
+# 各流式端点把它转成 SSE 注释 ": ping" 发给客户端；SSE 注释以 ":" 开头，
+# 按 SSE 规范会被标准客户端（EventSource、httpx-sse、OpenAI SDK）忽略，
+# 只用来让中间链路看到持续有数据，不改变任何文本内容。非流式端点直接
+# 跳过哨兵。正常出字时数据间隔远小于这个值，心跳基本不会触发。
+_CHAT_HEARTBEAT_INTERVAL = 15.0
+_HEARTBEAT = object()
+
+
 def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                      timeout: int, account_id: str | None,
                      images: list[str] | None = None,
@@ -553,7 +565,13 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
 
     try:
         while True:
-            kind, val = q.get()
+            try:
+                kind, val = q.get(timeout=_CHAT_HEARTBEAT_INTERVAL)
+            except queue.Empty:
+                # worker 还在等首字/等增量：发心跳哨兵，让流式端点转成
+                # SSE 注释保活，避免中间链路因 ~100 秒无数据掐断连接。
+                yield _HEARTBEAT
+                continue
             if kind == "data":
                 yield val
             elif kind == "error":
@@ -1981,18 +1999,25 @@ async def chat_completions(req: ChatRequest, response: Response = None, _=Depend
 
                 def _tee(gen):
                     for piece in gen:
-                        raw_out.append(piece)
+                        if piece is not _HEARTBEAT:
+                            raw_out.append(piece)
                         yield piece
 
                 stream_gen = _tee(safe_chat_stream(cookies, prompt, expires, timeout, account_id=acc_id, images=images, videos=videos))
                 if not tool_note:
                     for chunk in stream_gen:
+                        if chunk is _HEARTBEAT:
+                            yield ": ping\n\n"
+                            continue
                         for piece in _pace_text(chunk):
                             yield _sse(_chat_chunk(cid, created, model, {"content": piece}))
                     yield _sse(_chat_chunk(cid, created, model, {}, finish="stop"))
                 else:
                     buf, mode = "", None
                     for chunk in stream_gen:
+                        if chunk is _HEARTBEAT:
+                            yield ": ping\n\n"
+                            continue
                         if mode == "text":
                             for piece in _pace_text(chunk):
                                 yield _sse(_chat_chunk(cid, created, model, {"content": piece}))
@@ -2047,7 +2072,7 @@ async def chat_completions(req: ChatRequest, response: Response = None, _=Depend
                                  headers=_usage_headers(_SSE_HEADERS))
 
     def run() -> str:
-        return "".join(safe_chat_stream(cookies, prompt, expires, timeout, account_id=acc_id, images=images, videos=videos))
+        return "".join(c for c in safe_chat_stream(cookies, prompt, expires, timeout, account_id=acc_id, images=images, videos=videos) if c is not _HEARTBEAT)
 
     try:
         text = await asyncio.to_thread(run)
@@ -2163,6 +2188,9 @@ async def responses_api(req: ResponsesRequest, response: Response = None, _=Depe
                              "annotations": []}})
                 full = ""
                 for chunk in safe_chat_stream(cookies, prompt, expires, timeout, account_id=acc_id):
+                    if chunk is _HEARTBEAT:
+                        yield ": ping\n\n"
+                        continue
                     full += chunk
                     yield _sse_event("response.output_text.delta", {
                         "type": "response.output_text.delta", "item_id": mid,
@@ -2188,7 +2216,7 @@ async def responses_api(req: ResponsesRequest, response: Response = None, _=Depe
                                  headers=_usage_headers(_SSE_HEADERS))
 
     def run() -> str:
-        return "".join(safe_chat_stream(cookies, prompt, expires, timeout, account_id=acc_id))
+        return "".join(c for c in safe_chat_stream(cookies, prompt, expires, timeout, account_id=acc_id) if c is not _HEARTBEAT)
 
     try:
         text = await asyncio.to_thread(run)
@@ -2307,6 +2335,9 @@ async def anthropic_messages(req: AnthropicMessagesRequest, response: Response =
                 })
                 raw_out: list[str] = []
                 for chunk in safe_chat_stream(cookies, prompt, expires, timeout, account_id=acc_id):
+                    if chunk is _HEARTBEAT:
+                        yield ": ping\n\n"
+                        continue
                     raw_out.append(chunk)
                     for piece in _pace_text(chunk):
                         yield _sse_event("content_block_delta", {
@@ -2337,7 +2368,7 @@ async def anthropic_messages(req: AnthropicMessagesRequest, response: Response =
         )
 
     def run() -> str:
-        return "".join(safe_chat_stream(cookies, prompt, expires, timeout, account_id=acc_id))
+        return "".join(c for c in safe_chat_stream(cookies, prompt, expires, timeout, account_id=acc_id) if c is not _HEARTBEAT)
 
     try:
         text = await asyncio.to_thread(run)
