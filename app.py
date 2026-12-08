@@ -1,7 +1,7 @@
 """muse2api — 把 Muse(muse.ai) 网页免费账号的对话/生图/生视频额度反代成 API。
 
 OpenAI 兼容:
-  POST /v1/chat/completions          （文本 / 代码对话，支持 stream，可接 Codex）
+  POST /v1/chat/completions          （文本 / 代码对话，支持 stream，可接 Codex；支持 image_url 图片附件）
   POST /v1/images/generations
   POST /v1/videos  +  GET /v1/videos/{task_id}
   GET  /v1/models
@@ -447,7 +447,8 @@ def _renew_and_persist(acc_id: str, wake_vm: bool = True, force: bool = False) -
 
 
 def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
-                     timeout: int, account_id: str | None):
+                     timeout: int, account_id: str | None,
+                     images: list[str] | None = None):
     """Acquire a generation slot before the account lease; release both after cleanup."""
     import queue
     q = queue.Queue(maxsize=100)
@@ -502,7 +503,8 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                     engine.start()
                     for chunk in engine.chat_stream(
                         cur_cookies, prompt, cur_exp, timeout,
-                        account_id=cur_id, stop_event=stop_event
+                        account_id=cur_id, stop_event=stop_event,
+                        images=images,
                     ):
                         yielded = True
                         q.put(("data", chunk))
@@ -855,6 +857,31 @@ def _content_text(content) -> str:
                 parts.append(item)
         return "\n".join(p for p in parts if p)
     return str(content)
+
+
+def _chat_images(messages: list[ChatMessage]) -> list[str]:
+    """从 OpenAI 风格 messages 里抽出图片（image_url part），保持出现顺序。
+
+    只收 Data URL / URL / Base64 原串，交给 engine._attach_images 去归一化
+    （与生图参考图同一套校验：类型、大小、数量上限）。没有图时返回 []。
+    注意：build_chat_prompt 会把图片 part 扁平化成 "[图片]" 文字 —— 之前
+    这就是全部（图根本没发出去）；现在图片会另外经 _attach_images 真实
+    挂到聊天框，所以 "[图片]" 占位符终于名副其实。
+    """
+    images: list[str] = []
+    for m in messages or []:
+        content = getattr(m, "content", None)
+        if not isinstance(content, list):
+            continue
+        for item in content:
+            if not isinstance(item, dict) or item.get("type") != "image_url":
+                continue
+            url = item.get("image_url")
+            if isinstance(url, dict):
+                url = url.get("url")
+            if isinstance(url, str) and url.strip():
+                images.append(url.strip())
+    return images
 
 
 def build_chat_prompt(messages: list[ChatMessage]) -> str:
@@ -1870,11 +1897,16 @@ async def chat_completions(req: ChatRequest, response: Response = None, _=Depend
     请求带 `tools` 时，会注入【工具调用协议】并把模型输出的 JSON 解析回
     `tool_calls`（muse.ai 没有原生 function calling，这层属于协议适配）。
 
+    请求带 `image_url` 时，图片会真实挂到网页聊天框再发送（vision）：
+    先 `_attach_images` 再 `_send`，挂不上直接报 502，绝不静默回落到
+    纯文本 —— 之前版本是把图片扁平化成 "[图片]" 文字，模型根本看不到图。
+
     对话与生图/生视频共用同一个浏览器实例，靠 `GEN_LOCK` 串行。
     """
     prompt = build_chat_prompt(req.messages) or (req.prompt or "").strip()
     if not prompt:
         raise HTTPException(400, "messages 为空")
+    images = _chat_images(req.messages)
 
     # 工具调用协议默认不注入 —— 实测 muse.ai 的助手会明确拒绝输出"伪工具调用"，
     # 注入反而污染正常回答；详见 config.py 的 tool_protocol 注释。
@@ -1918,7 +1950,7 @@ async def chat_completions(req: ChatRequest, response: Response = None, _=Depend
                         raw_out.append(piece)
                         yield piece
 
-                stream_gen = _tee(safe_chat_stream(cookies, prompt, expires, timeout, account_id=acc_id))
+                stream_gen = _tee(safe_chat_stream(cookies, prompt, expires, timeout, account_id=acc_id, images=images))
                 if not tool_note:
                     for chunk in stream_gen:
                         for piece in _pace_text(chunk):
@@ -1981,7 +2013,7 @@ async def chat_completions(req: ChatRequest, response: Response = None, _=Depend
                                  headers=_usage_headers(_SSE_HEADERS))
 
     def run() -> str:
-        return "".join(safe_chat_stream(cookies, prompt, expires, timeout, account_id=acc_id))
+        return "".join(safe_chat_stream(cookies, prompt, expires, timeout, account_id=acc_id, images=images))
 
     try:
         text = await asyncio.to_thread(run)

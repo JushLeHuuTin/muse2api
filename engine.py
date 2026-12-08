@@ -1613,12 +1613,35 @@ class MuseEngine:
 
     def chat_stream(self, cookies: dict, prompt: str, expires: dict | None = None,
                     timeout: int | None = None, account_id: str | None = None,
-                    stop_event=None):
-        """发一条消息，流式 yield 增量文本。"""
+                    stop_event=None, images=None):
+        """发一条消息，流式 yield 增量文本。
+
+        images：可选图片列表（Data URL / URL / Base64，与生图参考图同格式）。
+        有图时先用 _attach_images 把图挂到聊天输入框再发送 —— 网页聊天框
+        支持附件，模型才能真正看到图（此前 chat API 把图片扁平化成 "[图片]"
+        文字，模型根本收不到图，Batch 0 实测 OCR 0/10 就是这个原因）。
+        """
         timeout = int(timeout or getattr(self.cfg, "chat_timeout", 300))
         self.ensure_page(cookies, expires, account_id=account_id)
         self.reset_thread(for_chat=True)
         base_agent, base_text, _ = self._poll_chat()
+        upload = None
+        try:
+            if images:
+                # reset_thread 之后再挂图：它可能导航到新会话，之前挂的附件会丢。
+                # _attach_images 内部先清旧附件，再逐个确认挂载；挂不上直接报错，
+                # 绝不静默回落到纯文本（静默回落就是 Batch 0 的 0/10 的根源）。
+                upload = self._attach_images(list(images))
+            yield from self._chat_stream_after_send(
+                prompt, base_agent, base_text, timeout, stop_event)
+        finally:
+            if upload:
+                shutil.rmtree(upload["dir"], ignore_errors=True)
+
+    def _chat_stream_after_send(self, prompt, base_agent, base_text, timeout,
+                                stop_event):
+        """_send + 轮询助手增量回复。独立成 helper 只为让 chat_stream 能用
+        try/finally 清理附件临时目录；逻辑与原来 chat_stream 后半段完全一致。"""
         self._send(prompt)
 
         t_sent = time.time()
