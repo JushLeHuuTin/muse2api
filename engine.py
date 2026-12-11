@@ -1611,19 +1611,54 @@ class MuseEngine:
             pass
         return 0, "", False
 
+    # 视频理解首字比纯文本/图片慢得多（实测 11 秒短片简单提问约 33 秒才出
+    # 首字，带时间戳的字幕提问超过 40 秒）：挂视频时首字等待放宽到 150 秒，
+    # 否则 "等待助手首字响应超时" 会把能回答的视频对话直接判死刑。
+    _VIDEO_FIRST_TOKEN_TIMEOUT = 150.0
+    _TEXT_FIRST_TOKEN_TIMEOUT = 40.0
+
     def chat_stream(self, cookies: dict, prompt: str, expires: dict | None = None,
                     timeout: int | None = None, account_id: str | None = None,
-                    stop_event=None):
-        """发一条消息，流式 yield 增量文本。"""
+                    stop_event=None, images=None, videos=None):
+        """发一条消息，流式 yield 增量文本。
+
+        images：可选图片列表（Data URL / URL / Base64，与生图参考图同格式）。
+        videos：可选视频列表（Data URL / URL / Base64，mp4/mov/webm/3gp，
+        单个 ≤40 MiB、时长 ≤120 秒，与生图参考视频同一套校验）。
+        有图/视频时先用 _attach_images 把素材挂到聊天输入框再发送 ——
+        网页聊天框支持附件，模型才能真正看到图、看懂视频（此前 chat API
+        把图片扁平化成 "[图片]" 文字，模型根本收不到图；视频同理）。
+        挂视频时首字等待放宽到 150 秒（视频理解首字慢，40 秒不够用）。
+        """
         timeout = int(timeout or getattr(self.cfg, "chat_timeout", 300))
         self.ensure_page(cookies, expires, account_id=account_id)
         self.reset_thread(for_chat=True)
         base_agent, base_text, _ = self._poll_chat()
+        upload = None
+        try:
+            media = list(images or []) + list(videos or [])
+            if media:
+                # reset_thread 之后再挂素材：它可能导航到新会话，之前挂的附件会丢。
+                # _attach_images 内部先清旧附件，再逐个确认挂载；挂不上直接报错，
+                # 绝不静默回落到纯文本（静默回落就是 Batch 0 的 0/10 的根源）。
+                upload = self._attach_images(media)
+            yield from self._chat_stream_after_send(
+                prompt, base_agent, base_text, timeout, stop_event,
+                first_token_timeout=(self._VIDEO_FIRST_TOKEN_TIMEOUT
+                                     if videos else self._TEXT_FIRST_TOKEN_TIMEOUT))
+        finally:
+            if upload:
+                shutil.rmtree(upload["dir"], ignore_errors=True)
+
+    def _chat_stream_after_send(self, prompt, base_agent, base_text, timeout,
+                                stop_event, first_token_timeout=40.0):
+        """_send + 轮询助手增量回复。独立成 helper 只为让 chat_stream 能用
+        try/finally 清理附件临时目录；逻辑与原来 chat_stream 后半段完全一致。"""
         self._send(prompt)
 
         t_sent = time.time()
         deadline = t_sent + timeout
-        first_token_deadline = min(deadline, t_sent + 40.0)
+        first_token_deadline = min(deadline, t_sent + first_token_timeout)
         sent, last, stable = "", None, 0
         got_first = False
 

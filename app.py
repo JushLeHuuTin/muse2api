@@ -1,7 +1,7 @@
 """muse2api — 把 Muse(muse.ai) 网页免费账号的对话/生图/生视频额度反代成 API。
 
 OpenAI 兼容:
-  POST /v1/chat/completions          （文本 / 代码对话，支持 stream，可接 Codex）
+  POST /v1/chat/completions          （文本 / 代码对话，支持 stream，可接 Codex；支持 image_url 图片附件）
   POST /v1/images/generations
   POST /v1/videos  +  GET /v1/videos/{task_id}
   GET  /v1/models
@@ -446,8 +446,22 @@ def _renew_and_persist(acc_id: str, wake_vm: bool = True, force: bool = False) -
     return store.get_account(acc_id)
 
 
+# 流式心跳：对话首字慢（视频理解实测 40 秒以上才出首字）时，客户端到
+# 服务器之间的隧道/代理会在约 100 秒无数据后掐断连接（实测视频提问在
+# 104~105 秒断流，而同样链路上有数据持续流动的长回答能活过 126 秒）。
+# safe_chat_stream 在队列空闲超过这个间隔就 yield 一个 _HEARTBEAT 哨兵，
+# 各流式端点把它转成 SSE 注释 ": ping" 发给客户端；SSE 注释以 ":" 开头，
+# 按 SSE 规范会被标准客户端（EventSource、httpx-sse、OpenAI SDK）忽略，
+# 只用来让中间链路看到持续有数据，不改变任何文本内容。非流式端点直接
+# 跳过哨兵。正常出字时数据间隔远小于这个值，心跳基本不会触发。
+_CHAT_HEARTBEAT_INTERVAL = 15.0
+_HEARTBEAT = object()
+
+
 def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
-                     timeout: int, account_id: str | None):
+                     timeout: int, account_id: str | None,
+                     images: list[str] | None = None,
+                     videos: list[str] | None = None):
     """Acquire a generation slot before the account lease; release both after cleanup."""
     import queue
     q = queue.Queue(maxsize=100)
@@ -502,7 +516,8 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                     engine.start()
                     for chunk in engine.chat_stream(
                         cur_cookies, prompt, cur_exp, timeout,
-                        account_id=cur_id, stop_event=stop_event
+                        account_id=cur_id, stop_event=stop_event,
+                        images=images, videos=videos,
                     ):
                         yielded = True
                         q.put(("data", chunk))
@@ -550,7 +565,13 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
 
     try:
         while True:
-            kind, val = q.get()
+            try:
+                kind, val = q.get(timeout=_CHAT_HEARTBEAT_INTERVAL)
+            except queue.Empty:
+                # worker 还在等首字/等增量：发心跳哨兵，让流式端点转成
+                # SSE 注释保活，避免中间链路因 ~100 秒无数据掐断连接。
+                yield _HEARTBEAT
+                continue
             if kind == "data":
                 yield val
             elif kind == "error":
@@ -851,10 +872,63 @@ def _content_text(content) -> str:
                     parts.append(str(item.get("text") or ""))
                 elif t == "image_url":
                     parts.append("[图片]")
+                elif t == "video_url":
+                    parts.append("[视频]")
             elif isinstance(item, str):
                 parts.append(item)
         return "\n".join(p for p in parts if p)
     return str(content)
+
+
+def _chat_images(messages: list[ChatMessage]) -> list[str]:
+    """从 OpenAI 风格 messages 里抽出图片（image_url part），保持出现顺序。
+
+    只收 Data URL / URL / Base64 原串，交给 engine._attach_images 去归一化
+    （与生图参考图同一套校验：类型、大小、数量上限）。没有图时返回 []。
+    注意：build_chat_prompt 会把图片 part 扁平化成 "[图片]" 文字 —— 之前
+    这就是全部（图根本没发出去）；现在图片会另外经 _attach_images 真实
+    挂到聊天框，所以 "[图片]" 占位符终于名副其实。
+    """
+    images: list[str] = []
+    for m in messages or []:
+        content = getattr(m, "content", None)
+        if not isinstance(content, list):
+            continue
+        for item in content:
+            if not isinstance(item, dict) or item.get("type") != "image_url":
+                continue
+            url = item.get("image_url")
+            if isinstance(url, dict):
+                url = url.get("url")
+            if isinstance(url, str) and url.strip():
+                images.append(url.strip())
+    return images
+
+
+def _chat_videos(messages: list[ChatMessage]) -> list[str]:
+    """从 OpenAI 风格 messages 里抽出视频（video_url part），保持出现顺序。
+
+    只收 Data URL / URL / Base64 原串，交给 engine._attach_images 去归一化
+    （与生图参考视频同一套校验：mp4/mov/webm/3gp，单个 ≤40 MiB、时长 ≤120 秒）。
+    没有视频时返回 []。与 _chat_images 对称：video_url part 在
+    build_chat_prompt 里扁平化成 "[视频]" 占位符，视频本身另外经
+    _attach_images 真实挂到聊天框（spike 已证实：11 秒短片挂上后模型能
+    描述视频内容，简单提问约 33 秒出首字）。
+    """
+    videos: list[str] = []
+    for m in messages or []:
+        content = getattr(m, "content", None)
+        if not isinstance(content, list):
+            continue
+        for item in content:
+            if not isinstance(item, dict) or item.get("type") != "video_url":
+                continue
+            url = item.get("video_url")
+            if isinstance(url, dict):
+                url = url.get("url")
+            if isinstance(url, str) and url.strip():
+                videos.append(url.strip())
+    return videos
 
 
 def build_chat_prompt(messages: list[ChatMessage]) -> str:
@@ -1870,11 +1944,21 @@ async def chat_completions(req: ChatRequest, response: Response = None, _=Depend
     请求带 `tools` 时，会注入【工具调用协议】并把模型输出的 JSON 解析回
     `tool_calls`（muse.ai 没有原生 function calling，这层属于协议适配）。
 
+    请求带 `image_url` 时，图片会真实挂到网页聊天框再发送（vision）：
+    先 `_attach_images` 再 `_send`，挂不上直接报 502，绝不静默回落到
+    纯文本 —— 之前版本是把图片扁平化成 "[图片]" 文字，模型根本看不到图。
+
+    请求带 `video_url` 时同理（video chat）：视频经 `_attach_images` 真实
+    挂到聊天框再发送，模型能看懂视频内容（spike：11 秒短片挂上后模型
+    正确描述了画面）。视频理解首字慢，首字等待放宽到 150 秒。
+
     对话与生图/生视频共用同一个浏览器实例，靠 `GEN_LOCK` 串行。
     """
     prompt = build_chat_prompt(req.messages) or (req.prompt or "").strip()
     if not prompt:
         raise HTTPException(400, "messages 为空")
+    images = _chat_images(req.messages)
+    videos = _chat_videos(req.messages)
 
     # 工具调用协议默认不注入 —— 实测 muse.ai 的助手会明确拒绝输出"伪工具调用"，
     # 注入反而污染正常回答；详见 config.py 的 tool_protocol 注释。
@@ -1915,18 +1999,25 @@ async def chat_completions(req: ChatRequest, response: Response = None, _=Depend
 
                 def _tee(gen):
                     for piece in gen:
-                        raw_out.append(piece)
+                        if piece is not _HEARTBEAT:
+                            raw_out.append(piece)
                         yield piece
 
-                stream_gen = _tee(safe_chat_stream(cookies, prompt, expires, timeout, account_id=acc_id))
+                stream_gen = _tee(safe_chat_stream(cookies, prompt, expires, timeout, account_id=acc_id, images=images, videos=videos))
                 if not tool_note:
                     for chunk in stream_gen:
+                        if chunk is _HEARTBEAT:
+                            yield ": ping\n\n"
+                            continue
                         for piece in _pace_text(chunk):
                             yield _sse(_chat_chunk(cid, created, model, {"content": piece}))
                     yield _sse(_chat_chunk(cid, created, model, {}, finish="stop"))
                 else:
                     buf, mode = "", None
                     for chunk in stream_gen:
+                        if chunk is _HEARTBEAT:
+                            yield ": ping\n\n"
+                            continue
                         if mode == "text":
                             for piece in _pace_text(chunk):
                                 yield _sse(_chat_chunk(cid, created, model, {"content": piece}))
@@ -1981,7 +2072,7 @@ async def chat_completions(req: ChatRequest, response: Response = None, _=Depend
                                  headers=_usage_headers(_SSE_HEADERS))
 
     def run() -> str:
-        return "".join(safe_chat_stream(cookies, prompt, expires, timeout, account_id=acc_id))
+        return "".join(c for c in safe_chat_stream(cookies, prompt, expires, timeout, account_id=acc_id, images=images, videos=videos) if c is not _HEARTBEAT)
 
     try:
         text = await asyncio.to_thread(run)
@@ -2097,6 +2188,9 @@ async def responses_api(req: ResponsesRequest, response: Response = None, _=Depe
                              "annotations": []}})
                 full = ""
                 for chunk in safe_chat_stream(cookies, prompt, expires, timeout, account_id=acc_id):
+                    if chunk is _HEARTBEAT:
+                        yield ": ping\n\n"
+                        continue
                     full += chunk
                     yield _sse_event("response.output_text.delta", {
                         "type": "response.output_text.delta", "item_id": mid,
@@ -2122,7 +2216,7 @@ async def responses_api(req: ResponsesRequest, response: Response = None, _=Depe
                                  headers=_usage_headers(_SSE_HEADERS))
 
     def run() -> str:
-        return "".join(safe_chat_stream(cookies, prompt, expires, timeout, account_id=acc_id))
+        return "".join(c for c in safe_chat_stream(cookies, prompt, expires, timeout, account_id=acc_id) if c is not _HEARTBEAT)
 
     try:
         text = await asyncio.to_thread(run)
@@ -2241,6 +2335,9 @@ async def anthropic_messages(req: AnthropicMessagesRequest, response: Response =
                 })
                 raw_out: list[str] = []
                 for chunk in safe_chat_stream(cookies, prompt, expires, timeout, account_id=acc_id):
+                    if chunk is _HEARTBEAT:
+                        yield ": ping\n\n"
+                        continue
                     raw_out.append(chunk)
                     for piece in _pace_text(chunk):
                         yield _sse_event("content_block_delta", {
@@ -2271,7 +2368,7 @@ async def anthropic_messages(req: AnthropicMessagesRequest, response: Response =
         )
 
     def run() -> str:
-        return "".join(safe_chat_stream(cookies, prompt, expires, timeout, account_id=acc_id))
+        return "".join(c for c in safe_chat_stream(cookies, prompt, expires, timeout, account_id=acc_id) if c is not _HEARTBEAT)
 
     try:
         text = await asyncio.to_thread(run)
